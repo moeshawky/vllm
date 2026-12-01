@@ -559,10 +559,11 @@ class Qwen4ExpModel(nn.Module):
         )
         weights = maybe_fuse_shared_experts(
             weights,
-            enabled=self.is_fused_shared_expert_enabled,
             n_routed_experts=getattr(self.config, "num_experts", 0) or 0,
             n_shared_experts=1,
             ckpt_prefix="mlp.shared_expert",
+            # 0.34.0 API takes a set of fused layer indices; empty disables fusion.
+            fused_shared_expert_layers=frozenset(),
         )
         # Use AutoWeightsLoader like nvidia — super().load_weights does not exist for nn.Module
         from vllm.model_executor.models.utils import AutoWeightsLoader
