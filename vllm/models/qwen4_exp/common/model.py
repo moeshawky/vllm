@@ -234,6 +234,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 layer_idx=self.layer_idx,
                 ple_dense_layer_id=ple_dense_layer_id,
                 prefix=f"{prefix}.ple",
+                ple_shard_dir=getattr(config, "ple_shard_dir", None),
             )
 
         if layer_type == "linear_attention":
@@ -347,17 +348,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prev_block_output = prev_injection = None
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
-                # PLE inputs not prepared by this runner (TPU path does not
-                # yet build ngram_context); skip the PLE contribution rather
-                # than aborting the whole request.
-                pass
-            else:
-                hidden_states = hidden_states + self.ple(
-                    hidden_states,
-                    input_ids,
-                    query_start_loc,
-                    ngram_context,
-                )
+                raise RuntimeError("PLE inputs were not prepared")
+            hidden_states = hidden_states + self.ple(
+                hidden_states,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+            )
 
         if prev_block_output is not None and prev_injection is not None:
             hidden_states, block_input, injection = attn_hc.combine_and_mix(
