@@ -14,6 +14,8 @@ provider for the n-gram embedding lookup boundary:
 
 from collections.abc import Sequence
 
+import numpy as np
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -28,7 +30,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .qwen4_exp_ple_host import HostBackedPLERowProvider
+from .ple_execution_adapter import HostBackedPLEExecutionAdapter
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -116,18 +118,29 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         self.ple_embed_dim = ple_embed_dim
         self._kv_out_sizes = [self.hc_hidden_size, self.hidden_size]
 
-        # ---- Host-backed PLE row provider (replaces CUDA UVA table) ----
+        # ---- Host-backed PLE execution adapter (A<->C boundary) ----
         # Shard directory is passed explicitly; if the shards are not
         # available (e.g. CPU bring-up without checkpoint files) the
-        # provider is disabled and lookups return zeros.
-        self.ple_row_provider: HostBackedPLERowProvider | None = None
+        # adapter is disabled and lookups return zeros.
+        self.ple_adapter: HostBackedPLEExecutionAdapter | None = None
         shard_dir = ple_shard_dir or getattr(config, "ple_shard_dir", None)
         if shard_dir is not None:
             try:
-                self.ple_row_provider = HostBackedPLERowProvider(shard_dir)
+                ngram_context_len = max(self.ngram_size - 1, 0)
+                num_heads = ngram_context_len * self.heads_per_ngram
+                self.ple_adapter = HostBackedPLEExecutionAdapter(
+                    shard_dir,
+                    global_scale=float(getattr(config, "ple_global_scale", 1.0)),
+                    multipliers=list(range(1, self.ngram_size + 1)),
+                    heads_vocab_sizes=[100_000] * num_heads,
+                    heads_offsets=[i * 100_000 for i in range(num_heads)],
+                    heads_per_ngram=self.heads_per_ngram,
+                    ngram_context_len=ngram_context_len,
+                    eos_token_id=self.eos_token_id,
+                )
             except (FileNotFoundError, OSError):
                 # Shards not present — lookups will return zeros below.
-                self.ple_row_provider = None
+                self.ple_adapter = None
 
         # Projection weights stay replicated even when their token rows are sharded.
         self.kv_proj = nn.Linear(
@@ -235,13 +248,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
 
         # Map each hash into its embedding-table partition.
         # ngram_heads = ctx_len * heads_per_ngram (mirrors Triton kernel).
-        sizes = torch.full((ngram_heads,), 100_000, dtype=torch.int64, device=input_ids.device)
-        base = 0
-        offsets_list = []
-        for _ in range(ngram_heads):
-            offsets_list.append(base)
-            base += 100_000
-        offsets = torch.tensor(offsets_list, dtype=torch.int64, device=input_ids.device)
+        sizes = self._get_vocab_sizes()[:ngram_heads].to(device=input_ids.device)
+        offsets = self._get_offsets()[:ngram_heads].to(device=input_ids.device)
         remainders = torch.remainder(mixed, sizes[None, :])
         remainders = torch.where(remainders < 0, remainders + sizes[None, :], remainders)
         ngram_ids = remainders + offsets[None, :]
@@ -250,7 +258,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
     def _get_multiplier(self, shift: int) -> torch.Tensor:
         if self.layer_multipliers is None:
             self.layer_multipliers = torch.arange(
-                self.ngram_size + 1, dtype=torch.int64
+                1, self.ngram_size + 2, dtype=torch.int64
             )
         return self.layer_multipliers[shift : shift + 1]
 
@@ -281,27 +289,34 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
     ) -> torch.Tensor:
         """Retrieve PLE rows for the given ngram IDs, transfer to device.
 
-        Host-side: compute row IDs, retrieve via HostBackedPLERowProvider,
-        transfer only required rows to device. Returns [num_tokens, ple_embed_dim].
+        Host-side: compute row IDs, retrieve via HostBackedPLEExecutionAdapter,
+        transfer only required rows to device, then FP8 E4M3FN dequantize on
+        device using the global scale. Returns [num_tokens, ple_embed_dim].
         """
         num_tokens = ngram_ids.shape[0]
         ngram_heads = ngram_ids.shape[1]
         embed_dim = self.ple_embed_dim // ngram_heads
 
-        if self.ple_row_provider is not None:
-            flat_ids = ngram_ids.reshape(-1).cpu().numpy()
-            rows = self.ple_row_provider.get_rows(flat_ids)
-            rows_t = torch.from_numpy(rows.copy()).to(device)  # [num_ids, row_bytes] uint8
+        if self.ple_adapter is not None:
+            rows, scales = self.ple_adapter.retrieve_and_transfer(ngram_ids)
+            # rows: np.ndarray uint8, shape (*ngram_ids.shape, row_bytes)
+            # scales: np.ndarray float32 scalar (global FP8 table scale)
+            rows_t = torch.from_numpy(rows.copy()).to(device)  # uint8
             itemsize = torch.tensor([], dtype=dtype).element_size()
             row_bytes = rows_t.shape[1]
             if rows_t.shape[0] > 0 and row_bytes == embed_dim * itemsize:
-                embeddings = rows_t.view(dtype).reshape(num_tokens, ngram_heads, embed_dim)
+                # Reinterpret FP8 E4M3FN bytes, then dequantize by global scale.
+                fp8_rows = rows_t.view(torch.float8_e4m3fn).to(dtype)
+                scale_t = torch.from_numpy(scales).to(device=device, dtype=dtype)
+                embeddings = (fp8_rows * scale_t).reshape(
+                    num_tokens, ngram_heads, embed_dim
+                )
             else:
                 embeddings = torch.zeros(
                     num_tokens, ngram_heads, embed_dim, device=device, dtype=dtype
                 )
         else:
-            # No provider available — return zeros (safe fallback for bring-up).
+            # No adapter available — return zeros (safe fallback for bring-up).
             embeddings = torch.zeros(
                 num_tokens, ngram_heads, embed_dim, device=device, dtype=dtype
             )
@@ -430,7 +445,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         gated_output, conv_input = self._ple_gate_torch(key, value, hidden_states)
 
         # 5. Short convolution (pure torch) fused with residual.
-        self._short_conv_torch(conv_input, gated_output, hidden_states)
+        gated_output = self._short_conv_torch(conv_input, gated_output, hidden_states)
 
         return gated_output
 
