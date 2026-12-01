@@ -29,9 +29,16 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.model_executor.layers.fused_moe.utils import (
-    is_model_fused_shared_expert_compatible,
-)
+try:
+    from vllm.model_executor.layers.fused_moe.utils import (
+        is_model_fused_shared_expert_compatible,
+    )
+except ImportError:
+    # Older vLLM (0.34.0) does not provide this helper; treat as
+    # "not compatible" so shared experts are loaded unfused (correct, just
+    # not fused). Smallest safe fix for candidate bring-up.
+    def is_model_fused_shared_expert_compatible(*args, **kwargs):
+        return False
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
