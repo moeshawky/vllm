@@ -234,8 +234,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             mixed = mixed ^ torch.where(apply_mask, term, zeros)
 
         # Map each hash into its embedding-table partition.
-        sizes = self._get_vocab_sizes()  # [ngram_heads]
-        offsets = self._get_offsets()  # [ngram_heads]
+        # ngram_heads = ctx_len * heads_per_ngram (mirrors Triton kernel).
+        sizes = torch.full((ngram_heads,), 100_000, dtype=torch.int64, device=input_ids.device)
+        base = 0
+        offsets_list = []
+        for _ in range(ngram_heads):
+            offsets_list.append(base)
+            base += 100_000
+        offsets = torch.tensor(offsets_list, dtype=torch.int64, device=input_ids.device)
         remainders = torch.remainder(mixed, sizes[None, :])
         remainders = torch.where(remainders < 0, remainders + sizes[None, :], remainders)
         ngram_ids = remainders + offsets[None, :]
@@ -318,23 +324,30 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         """
         eps = self.norm_key.eps
         H = value.shape[-1]
+        T = hidden.shape[0]
+        HC = hidden.shape[-1] // H  # hc_hidden_size // hidden_size
 
-        k = key.float()
-        q = hidden.float()
+        # Reshape to [T, HC, H] for per-head computation (mirrors Triton kernel).
+        k = key.float().view(T, HC, H)
+        q = hidden.float().view(T, HC, H)
+
+        # RMS-norm per head, then apply per-channel gain (norm_weight: [HC*H]).
         k_n = k * torch.rsqrt(k.square().mean(dim=-1, keepdim=True) + eps)
-        k_n = k_n * (1.0 + self.norm_key.weight.float())
+        k_n = k_n * (1.0 + self.norm_key.weight.float().view(1, HC, H))
         q_n = q * torch.rsqrt(q.square().mean(dim=-1, keepdim=True) + eps)
-        q_n = q_n * (1.0 + self.norm_query.weight.float())
+        q_n = q_n * (1.0 + self.norm_query.weight.float().view(1, HC, H))
 
-        dot = (k_n * q_n).sum(dim=-1)  # [T, HC]
+        # Dot product per head -> [T, HC].
+        dot = (k_n * q_n).sum(dim=-1)
         d = dot / torch.sqrt(torch.tensor(float(H), device=dot.device, dtype=dot.dtype))
         sign = torch.where(d < 0, -1.0, torch.where(d > 0, 1.0, 0.0))
         magnitude = torch.sqrt(torch.clamp(d.abs(), min=1e-6))
         g = torch.sigmoid(sign * magnitude).float()  # [T, HC]
 
-        v = value.float()
-        gated = g.unsqueeze(-1) * v  # [T, HC, H]
-        gated = gated.reshape(gated.shape[0], -1)  # [T, HC*H]
+        # Gate: g[T, HC] * value[T, H] -> [T, HC, H] -> [T, HC*H].
+        v = value.float().unsqueeze(1)  # [T, 1, H]
+        gated = g.unsqueeze(-1) * v  # [T, HC, 1] * [T, 1, H] = [T, HC, H]
+        gated = gated.reshape(T, HC * H)  # [T, HC*H]
         gf = gated
         normed = gf * torch.rsqrt(gf.square().mean(dim=-1, keepdim=True) + eps)
         normed = normed * (1.0 + self.norm_conv.weight.float())
