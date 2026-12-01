@@ -212,7 +212,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # Request index for each token via searchsorted on query_start_loc.
         arange = torch.arange(num_tokens, device=input_ids.device)
         starts = query_start_loc[1:]
-        req_idx = torch.searchsorted(starts, arange, right=True) - 1
+        # torchax/TPU backend lacks the `right` kwarg for searchsorted; emulate
+        # right=True (insertion point after equal elements) via a comparison.
+        req_idx = (starts[None, :] <= arange[:, None]).sum(dim=1) - 1
         req_idx = req_idx.clamp_min(0).clamp_max(num_reqs - 1)
         req_start = query_start_loc.index_select(0, req_idx)
         chunk_pos = arange - req_start  # position within request
