@@ -8,6 +8,10 @@ from typing import ClassVar
 import torch
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionMetadata,
@@ -65,3 +69,66 @@ class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
     def update_draft_decode_metadata(self, metadata: Qwen4ExpQSAMetadata) -> None:
         """Decode batch bounds stay fixed and addresses reference runner buffers."""
         pass
+
+
+class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+    """TPU/CPU-compatible Qwen4Exp QSA attention.
+
+    Wraps Qwen3NextAttention with standard (non-Triton, non-FlashInfer)
+    attention so the layer can be instantiated on CPU/TPU without CUDA
+    kernels. Implements the AttentionLayerBase interface for the v1 engine.
+    """
+
+    supports_dcp = False
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config,
+        layer_id: int,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        # Qwen3NextAttention owns the actual attention computation
+        # (qkv_proj, o_proj, rotary_emb, q/k norms, self.attn).
+        Qwen3NextAttention.__init__(
+            self,
+            config=config,
+            model_config=model_config,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        AttentionLayerBase.__init__(self)
+        self.layer_id = layer_id
+        self.kv_cache = torch.tensor([])
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        return Qwen3NextAttention.forward(self, positions, hidden_states)
+
+    def load_weights(self, weights) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights)
+
+    def get_attn_backend(self):
+        return self.attn.get_attn_backend()
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return self.attn.get_kv_cache_config(vllm_config)
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        self.kv_cache = kv_cache
+        self.attn.bind_kv_cache(kv_cache)
+
+
+__all__ = [
+    "Qwen4ExpQSAMetadata",
+    "Qwen4ExpQSAMetadataBuilder",
+    "Qwen4ExpQSAAttention",
+]
