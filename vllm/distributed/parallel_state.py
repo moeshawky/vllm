@@ -2224,7 +2224,12 @@ def initialize_model_parallel(
         if config.engram_config is not None
         else tensor_model_parallel_size
     )
-    if engram_tensor_parallel_size == tensor_model_parallel_size:
+    if (
+        engram_tensor_parallel_size == tensor_model_parallel_size
+        or all_ranks.numel() < engram_tensor_parallel_size
+    ):
+        # Single-process TPU (JAX mesh) has world_size=1; the separate
+        # engram-TP group cannot be formed. Alias to the main TP group.
         _ETP = _TP
     else:
         group_ranks = (
