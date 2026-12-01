@@ -261,8 +261,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                 )
-        elif layer_type == "qwen_sparse_attention":
+        elif layer_type in ("qwen_sparse_attention", "indexed_attention"):
             # Qwen4Exp sparse layers are transformed full_attention (checkpoint has self_attn with indexer).
+            # Transformers v5.18 renamed qwen_sparse_attention -> indexed_attention.
             # No sparse kernel on TPU — fallback to dense self_attn like full_attention.
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
             if not use_qsa or Qwen4ExpQSAAttention is None:
@@ -363,7 +364,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
-        elif self.layer_type in ("full_attention", "qwen_sparse_attention"):
+        elif self.layer_type in ("full_attention", "qwen_sparse_attention", "indexed_attention"):
             attn_out = self.self_attn(
                 hidden_states=block_input,
                 positions=positions,
